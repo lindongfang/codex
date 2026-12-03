@@ -725,7 +725,7 @@ impl Session {
             // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
             self.input_queue.clear_pending(&active_turn).await;
         }
-        if reason == TurnAbortReason::Interrupted && aborted_turn {
+        if reason.is_interruption() && aborted_turn {
             self.maybe_start_turn_for_pending_work().await;
         }
     }
@@ -776,10 +776,7 @@ impl Session {
         if turn.sub_id != turn_id {
             return None;
         }
-        if matches!(
-            reason,
-            TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
-        ) {
+        if reason.is_interruption() || *reason == TurnAbortReason::BudgetLimited {
             self.mark_interrupted();
         }
         active.take()
@@ -814,7 +811,7 @@ impl Session {
         if active_turn.finishing.is_some() {
             self.clear_taskless_turn(&active_turn.turn_state).await;
         }
-        if reason == TurnAbortReason::Interrupted {
+        if reason.is_interruption() {
             self.maybe_start_turn_for_pending_work().await;
         }
     }
@@ -1086,10 +1083,9 @@ impl Session {
                 turn_id: turn_context.sub_id.clone(),
                 profile,
             });
-        let idle_cause = if matches!(
-            abort.as_ref().map(|(reason, _)| reason),
-            Some(TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited)
-        ) {
+        let idle_cause = if abort.as_ref().is_some_and(|(reason, _)| {
+            reason.is_interruption() || *reason == TurnAbortReason::BudgetLimited
+        }) {
             ThreadIdleCause::Interrupted
         } else if abort.is_none() && turn_context.terminal_error.lock().await.is_some() {
             ThreadIdleCause::Failed
@@ -1097,7 +1093,7 @@ impl Session {
             ThreadIdleCause::Completed
         };
         let event = if let Some((reason, error)) = abort {
-            if reason == TurnAbortReason::Interrupted {
+            if reason.is_interruption() {
                 run_turn_interrupt_hooks(self, &turn_context, &turn_state).await;
             }
             self.emit_turn_abort_lifecycle(reason.clone(), turn_context.extension_data.as_ref())
@@ -1176,13 +1172,12 @@ impl Session {
         mut active: MutexGuard<'_, Option<ActiveTurn>>,
         reason: &TurnAbortReason,
     ) -> Option<ActiveTurn> {
-        if matches!(
-            reason,
-            TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
-        ) && active.as_ref().is_some_and(|turn| {
-            turn.task.is_some()
-                || (self.enabled(Feature::WakeOnAgentMessages) && turn.finishing.is_none())
-        }) {
+        if (reason.is_interruption() || *reason == TurnAbortReason::BudgetLimited)
+            && active.as_ref().is_some_and(|turn| {
+                turn.task.is_some()
+                    || (self.enabled(Feature::WakeOnAgentMessages) && turn.finishing.is_none())
+            })
+        {
             // A message wake can reserve work before registering a task. Mark
             // it interrupted too, but leave a finishing turn's status intact
             // until its terminal event is persisted.
@@ -1263,7 +1258,7 @@ impl Session {
         trace!(task_kind = ?task.kind, sub_id, "aborting running task");
         task.cancellation_token.cancel();
         let interrupt = async {
-            if reason == TurnAbortReason::Interrupted
+            if reason.is_interruption()
                 && task
                     .turn_context
                     .config
@@ -1323,7 +1318,7 @@ impl Session {
             .abort(Arc::clone(self), Arc::clone(&task.turn_context))
             .await;
 
-        if reason == TurnAbortReason::Interrupted {
+        if reason.is_interruption() {
             // Injection acknowledges queueing. Preserve accepted agent mail before
             // teardown discards pending input and the host observes TurnAborted.
             let model_info = task.turn_context.capture_current_model_info();

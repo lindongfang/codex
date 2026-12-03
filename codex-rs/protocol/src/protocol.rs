@@ -4791,9 +4791,16 @@ pub struct TurnAbortedEvent {
 #[strum(serialize_all = "snake_case")]
 pub enum TurnAbortReason {
     Interrupted,
+    ApprovalCancelled,
     Replaced,
     ReviewEnded,
     BudgetLimited,
+}
+
+impl TurnAbortReason {
+    pub fn is_interruption(&self) -> bool {
+        matches!(self, Self::Interrupted | Self::ApprovalCancelled)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]

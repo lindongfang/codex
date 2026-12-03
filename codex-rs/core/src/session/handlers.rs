@@ -45,6 +45,8 @@ use codex_protocol::protocol::RealtimeConversationListVoicesResponseEvent;
 use codex_protocol::protocol::RealtimeVoicesList;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ReviewRequest;
+use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::WarningEvent;
@@ -313,9 +315,17 @@ impl Session {
                 active_turn_id
             };
             if let Some(turn_id) = turn_id {
+                let reason = if matches!(
+                    self.state.lock().await.session_configuration.session_source,
+                    SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+                ) {
+                    TurnAbortReason::ApprovalCancelled
+                } else {
+                    TurnAbortReason::Interrupted
+                };
                 self.abort_turn_if_active_with_publication(
                     &turn_id,
-                    TurnAbortReason::Interrupted,
+                    reason,
                     /*error*/ None,
                     pending.resolve_command(&decision),
                 )

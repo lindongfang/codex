@@ -99,7 +99,7 @@ impl Session {
             .take_pending_input_for_turn_state(turn_state)
             .await;
         let model_info = context.capture_current_model_info();
-        if abort_reason != Some(&TurnAbortReason::Interrupted) {
+        if !abort_reason.is_some_and(TurnAbortReason::is_interruption) {
             run_hooks_and_record_input_entries(
                 self,
                 context,

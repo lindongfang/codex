@@ -627,6 +627,26 @@ async fn on_event_updates_status_from_turn_aborted() {
 
     let expected = AgentStatus::Interrupted;
     assert_eq!(status, Some(expected));
+    assert!(!super::super::status::is_final(&AgentStatus::Interrupted));
+}
+
+#[tokio::test]
+async fn approval_cancelled_turn_releases_agent_wait() {
+    let status = agent_status_from_event(&EventMsg::TurnAborted(TurnAbortedEvent {
+        root_turn_id: None,
+        turn_id: Some("turn-1".to_string()),
+        started_at: None,
+        reason: TurnAbortReason::ApprovalCancelled,
+        error: None,
+        completed_at: None,
+        duration_ms: None,
+    }))
+    .expect("approval cancellation should update agent status");
+
+    assert!(super::super::status::is_final(&status));
+    assert!(
+        matches!(status, AgentStatus::Errored(message) if message.contains("cancelled tool approval"))
+    );
 }
 
 #[tokio::test]

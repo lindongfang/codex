@@ -1,3 +1,4 @@
+use anyhow::Context;
 use anyhow::Result;
 use assert_matches::assert_matches;
 use codex_agent_graph_store::AgentGraphStore;
@@ -17,12 +18,14 @@ use codex_core::TurnInputRequest;
 use codex_core::TurnStartOptions;
 use codex_core::config::AgentRoleConfig;
 use codex_core::config::Config;
+use codex_core::config::Constrained;
 use codex_core::config::CurrentTimeReminderConfig;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
 use codex_history::RolloutItem;
 use codex_models_manager::bundled_models_response;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::items::SubAgentActivityItem;
 use codex_protocol::items::TurnItem;
@@ -36,6 +39,7 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SKILLS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentActivityKind;
@@ -43,6 +47,7 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
+use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::user_input::UserInput;
 use codex_skills_extension::SkillsExtensionConfig;
 use codex_thread_store::DeleteThreadsParams;
@@ -2734,6 +2739,7 @@ async fn multi_agent_v2_spawn_sends_agent_message_to_child(
 enum CompletionScenario {
     Completed,
     TerminalError,
+    ApprovalCancelled,
 }
 
 #[test_case(
@@ -2750,6 +2756,11 @@ enum CompletionScenario {
     CompletionScenario::TerminalError,
     ThreadHistoryMode::Paginated;
     "terminal_error"
+)]
+#[test_case(
+    CompletionScenario::ApprovalCancelled,
+    ThreadHistoryMode::Paginated;
+    "approval_cancelled"
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plaintext_multi_agent_v2_completion_sends_agent_message(
@@ -2783,6 +2794,20 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             ev_completed("resp-child-1"),
         ],
         CompletionScenario::TerminalError => vec![ev_response_created("resp-child-1")],
+        CompletionScenario::ApprovalCancelled => vec![
+            ev_response_created("resp-child-1"),
+            ev_function_call(
+                "cancelled-command",
+                "exec_command",
+                &json!({
+                    "cmd": "echo approval-probe",
+                    "sandbox_permissions": "require_escalated",
+                    "justification": "Exercise explicit approval cancellation."
+                })
+                .to_string(),
+            ),
+            ev_completed("resp-child-1"),
+        ],
     };
     let child_request = mount_response_once_match(
         &server,
@@ -2825,6 +2850,11 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             ),
             error,
         ),
+        CompletionScenario::ApprovalCancelled => (
+            "Agent errored: The user cancelled tool approval, ending this turn. Do not retry the cancelled action without explicit user authorization.\n\nThis agent's turn failed. If you still need this agent, use the available collaboration tools to give it another task."
+                .to_string(),
+            "cancelled tool approval",
+        ),
     };
     let notification = format!(
         "Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/worker\nPayload:\n{payload}"
@@ -2865,7 +2895,12 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     .await;
     let test = test_codex()
         .with_model("koffing")
-        .with_config(|config| {
+        .with_config(move |config| {
+            if matches!(scenario, CompletionScenario::ApprovalCancelled) {
+                config.permissions.approval_policy =
+                    Constrained::allow_any(AskForApproval::OnRequest);
+                config.approvals_reviewer = ApprovalsReviewer::User;
+            }
             config
                 .features
                 .enable(Feature::Collab)
@@ -2882,7 +2917,16 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
         .build(&server)
         .await?;
 
-    test.submit_turn(TURN_1_PROMPT).await?;
+    if matches!(scenario, CompletionScenario::ApprovalCancelled) {
+        test.submit_turn_with_approval_and_permission_profile(
+            TURN_1_PROMPT,
+            AskForApproval::OnRequest,
+            PermissionProfile::read_only(),
+        )
+        .await?;
+    } else {
+        test.submit_turn(TURN_1_PROMPT).await?;
+    }
     let deadline = Instant::now() + Duration::from_secs(2);
     let (child_request, child_turn_metadata) = loop {
         let child_request = child_request.requests().into_iter().find_map(|request| {
@@ -2923,6 +2967,26 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     } else {
         None
     };
+    let approval_to_cancel = if matches!(scenario, CompletionScenario::ApprovalCancelled) {
+        let worker_id = test.codex.resolve_agent_reference("/root/worker").await?;
+        let worker = test.thread_manager.get_thread(worker_id).await?;
+        let approval = timeout(
+            Duration::from_secs(5),
+            wait_for_event_match(&worker, |event| match event {
+                EventMsg::ExecApprovalRequest(approval) => Some(Ok(approval.clone())),
+                EventMsg::TurnComplete(completed) => Some(Err(anyhow::anyhow!(
+                    "child turn ended before requesting approval: {:?}",
+                    completed.error,
+                ))),
+                _ => None,
+            }),
+        )
+        .await
+        .context("waiting for the child's command approval")??;
+        Some((worker, approval))
+    } else {
+        None
+    };
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
             text: TURN_2_NO_WAIT_PROMPT.to_string(),
@@ -2943,6 +3007,18 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
                 match event.msg {
                     EventMsg::TurnStarted(event) => {
                         active_turn_id = Some(event.turn_id);
+                    }
+                    EventMsg::ItemStarted(event) if event.item.id() == "wait-agent-call" => {
+                        if let Some((worker, approval)) = &approval_to_cancel {
+                            worker
+                                .submit(Op::ExecApproval {
+                                    id: approval.effective_approval_id(),
+                                    turn_id: Some(approval.turn_id.clone()),
+                                    decision: ReviewDecision::Abort,
+                                })
+                                .await
+                                .expect("submit the child's cancellation");
+                        }
                     }
                     EventMsg::ItemStarted(event)
                         if matches!(
@@ -2978,6 +3054,18 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
         })
         .await
         .expect("timed out waiting for parent turn completion");
+    if let Some((worker, _)) = approval_to_cancel {
+        let aborted = timeout(
+            Duration::from_secs(2),
+            wait_for_event_match(&worker, |event| match event {
+                EventMsg::TurnAborted(aborted) => Some(aborted.clone()),
+                _ => None,
+            }),
+        )
+        .await
+        .context("waiting for the cancelled child's turn to end")?;
+        assert_eq!(aborted.reason, TurnAbortReason::ApprovalCancelled);
+    }
 
     let request = wait_for_requests(&agent_request)
         .await?

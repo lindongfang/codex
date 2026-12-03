@@ -387,7 +387,7 @@ where
 
             let turn_id = input.turn_store.level_id();
             input.thread_store.remove::<TurnStartOptions>();
-            if input.reason != codex_protocol::protocol::TurnAbortReason::Interrupted {
+            if !input.reason.is_interruption() {
                 runtime.accounting_state().reset_empty_responses();
             }
             if let Err(err) = runtime
@@ -406,7 +406,8 @@ where
             }
             let accounting = runtime.accounting_state();
             match input.reason {
-                codex_protocol::protocol::TurnAbortReason::Interrupted => {
+                codex_protocol::protocol::TurnAbortReason::Interrupted
+                | codex_protocol::protocol::TurnAbortReason::ApprovalCancelled => {
                     accounting.interrupt_turn(turn_id);
                 }
                 codex_protocol::protocol::TurnAbortReason::Replaced
